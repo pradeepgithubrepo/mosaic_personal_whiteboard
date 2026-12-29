@@ -46,44 +46,37 @@ export const SettingsPage: React.FC = () => {
   const [logs, setLogs] = useState<ImportLog[]>([])
 
   useEffect(() => {
-    const email = localStorage.getItem('whiteboard_oauth_user_email')
-    const name = localStorage.getItem('whiteboard_oauth_user_name')
-    const picture = localStorage.getItem('whiteboard_oauth_user_picture')
-    const token = localStorage.getItem('whiteboard_oauth_access_token')
-
-    if (token && email) {
-      setProfile({ email, name: name || 'Google User', picture: picture || '' })
-      setConnected(true)
-    } else {
-      // Check if server-side protected session exists
-      fetch('/.netlify/functions/google-auth', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ action: 'session' }),
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (data?.connected && data.user?.email) {
-            setProfile({
-              email: data.user.email,
-              name: data.user.name || 'Google User',
-              picture: data.user.picture || '',
-            })
-            setConnected(true)
-            localStorage.setItem('whiteboard_oauth_user_email', data.user.email)
-            if (data.user.name) localStorage.setItem('whiteboard_oauth_user_name', data.user.name)
-            if (data.user.picture) localStorage.setItem('whiteboard_oauth_user_picture', data.user.picture)
-          } else {
-            setProfile(null)
-            setConnected(false)
-          }
-        })
-        .catch(() => {
+    localStorage.removeItem('whiteboard_oauth_access_token')
+    localStorage.removeItem('whiteboard_oauth_expires_at')
+    localStorage.removeItem('whiteboard_oauth_refresh_token')
+    // The HttpOnly server session is the source of truth for account status.
+    fetch('/.netlify/functions/google-auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ action: 'session' }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.connected && data.user?.email) {
+          setProfile({
+            email: data.user.email,
+            name: data.user.name || 'Google User',
+            picture: data.user.picture || '',
+          })
+          setConnected(true)
+          localStorage.setItem('whiteboard_oauth_user_email', data.user.email)
+          if (data.user.name) localStorage.setItem('whiteboard_oauth_user_name', data.user.name)
+          if (data.user.picture) localStorage.setItem('whiteboard_oauth_user_picture', data.user.picture)
+        } else {
           setProfile(null)
           setConnected(false)
-        })
-    }
+        }
+      })
+      .catch(() => {
+        setProfile(null)
+        setConnected(false)
+      })
 
     // Load whiteboard import logs
     setLogs(ImportManager.getImportLogs())
@@ -104,6 +97,7 @@ export const SettingsPage: React.FC = () => {
   }
 
   const handleDisconnect = async () => {
+    GoogleDriveProvider.clearAccessToken()
     // Revoke and clear server-side HttpOnly session cookie
     try {
       await fetch('/.netlify/functions/google-auth', {

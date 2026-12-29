@@ -4,19 +4,23 @@ const COOKIE_NAME = 'mosaic_oauth_session'
 const SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600 // 30 days
 
 function getEncryptionKey() {
-  const secret =
-    process.env.TOKEN_ENCRYPTION_KEY ||
-    process.env.SESSION_SECRET ||
-    'mosaic-default-fallback-token-encryption-key-must-be-configured'
-  return crypto.createHash('sha256').update(secret).digest()
+  const secret = process.env.TOKEN_ENCRYPTION_KEY
+  if (!secret || secret.length < 32) throw new Error('TOKEN_ENCRYPTION_KEY must contain at least 32 characters.')
+  return crypto.createHash('sha256').update(`mosaic-token:${secret}`).digest()
 }
 
 function getSessionHmacKey() {
-  const secret =
-    process.env.SESSION_SECRET ||
-    process.env.TOKEN_ENCRYPTION_KEY ||
-    'mosaic-default-fallback-session-secret-must-be-configured'
-  return crypto.createHash('sha256').update(secret).digest()
+  const secret = process.env.SESSION_SECRET
+  if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must contain at least 32 characters.')
+  return crypto.createHash('sha256').update(`mosaic-session:${secret}`).digest()
+}
+
+function secretsConfigured() {
+  return Boolean(
+    process.env.TOKEN_ENCRYPTION_KEY && process.env.TOKEN_ENCRYPTION_KEY.length >= 32 &&
+    process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 32 &&
+    process.env.TOKEN_ENCRYPTION_KEY !== process.env.SESSION_SECRET
+  )
 }
 
 export function encryptSession(data) {
@@ -140,13 +144,38 @@ function json(statusCode, body, cookie = null, origin = null) {
 export const handler = async (event) => {
   const origin = event.headers?.origin || event.headers?.Origin || null
 
+  // All browser mutations and session reads are same-origin JSON POSTs.
+  if (event.httpMethod !== 'POST' && event.httpMethod !== 'OPTIONS') {
+    return json(405, { error: 'Method not allowed.' })
+  }
+
+  const requestHost = event.headers?.['x-forwarded-host'] || event.headers?.['X-Forwarded-Host'] || event.headers?.host || event.headers?.Host
+  if (event.httpMethod === 'POST' || event.httpMethod === 'OPTIONS') {
+    if (!origin || !requestHost) return json(403, { error: 'A same-origin request is required.' })
+    try {
+      const parsedOrigin = new URL(origin)
+      if (parsedOrigin.host !== requestHost || !['https:', 'http:'].includes(parsedOrigin.protocol)) {
+        return json(403, { error: 'Cross-origin requests are not allowed.' })
+      }
+    } catch {
+      return json(403, { error: 'Invalid request origin.' })
+    }
+    if (event.httpMethod === 'POST') {
+      const contentType = event.headers?.['content-type'] || event.headers?.['Content-Type'] || ''
+      if (!contentType.toLowerCase().startsWith('application/json')) {
+        return json(415, { error: 'Content-Type must be application/json.' }, null, origin)
+      }
+      if ((event.body || '').length > 8192) return json(413, { error: 'Request is too large.' }, null, origin)
+    }
+  }
+
   if (event.httpMethod === 'OPTIONS') {
     return {
       statusCode: 204,
       headers: {
-        'Access-Control-Allow-Origin': origin || '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
+        'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
         'Access-Control-Allow-Credentials': 'true',
       },
       body: '',
@@ -171,20 +200,30 @@ export const handler = async (event) => {
   if (!action && event.path) {
     const segments = event.path.split('/')
     const lastSegment = segments[segments.length - 1]
-    if (['exchange', 'refresh', 'session', 'logout'].includes(lastSegment)) {
+    if (['start', 'exchange', 'refresh', 'session', 'logout'].includes(lastSegment)) {
       action = lastSegment
     }
   }
 
-  if (event.httpMethod === 'GET' && !action) {
-    action = 'session'
-  }
-
-  const clientId = process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID
+  const clientId = process.env.GOOGLE_CLIENT_ID
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET
   const configuredRedirectUri = process.env.GOOGLE_REDIRECT_URI || process.env.VITE_GOOGLE_REDIRECT_URI
 
   try {
+    if (!secretsConfigured()) {
+      return json(500, {
+        error: 'Google OAuth session protection is not configured. Set distinct TOKEN_ENCRYPTION_KEY and SESSION_SECRET values (at least 32 characters each) in Netlify.',
+      }, null, origin)
+    }
+
+    if (action === 'start') {
+      if (event.httpMethod !== 'POST') return json(405, { error: 'Method not allowed for OAuth start.' }, null, origin)
+      const session = getSession(event) || {}
+      session.oauthState = crypto.randomBytes(32).toString('base64url')
+      session.oauthStateIssuedAt = Date.now()
+      return json(200, { state: session.oauthState }, serializeSessionCookie(encryptSession(session), event), origin)
+    }
+
     // -------------------------------------------------------------
     // ACTION: EXCHANGE (Authorization Code -> Tokens)
     // -------------------------------------------------------------
@@ -206,18 +245,30 @@ export const handler = async (event) => {
       }
 
       const code = requestBody.code || event.queryStringParameters?.code
-      const redirectUri =
-        requestBody.redirect_uri ||
-        requestBody.redirectUri ||
-        event.queryStringParameters?.redirect_uri ||
-        configuredRedirectUri
+      const redirectUri = configuredRedirectUri
+      const existingSession = getSession(event)
+      const state = requestBody.state
+
+      if (
+        !state ||
+        !existingSession?.oauthState ||
+        state !== existingSession.oauthState ||
+        Date.now() - existingSession.oauthStateIssuedAt > 10 * 60 * 1000
+      ) {
+        return json(400, { error: 'OAuth state is missing, expired, or invalid. Please start Google sign-in again.' }, null, origin)
+      }
 
       if (!code) {
         return json(400, { error: 'Missing authorization code.' }, null, origin)
       }
 
       if (!redirectUri) {
-        return json(400, { error: 'Missing redirect_uri.' }, null, origin)
+        return json(500, { error: 'GOOGLE_REDIRECT_URI is not configured on the server.' }, null, origin)
+      }
+
+      const requestedRedirectUri = requestBody.redirect_uri || requestBody.redirectUri
+      if (requestedRedirectUri && requestedRedirectUri !== redirectUri) {
+        return json(400, { error: 'The OAuth redirect URI does not match GOOGLE_REDIRECT_URI.' }, null, origin)
       }
 
       const params = new URLSearchParams()
@@ -274,7 +325,6 @@ export const handler = async (event) => {
       // If no new refresh_token was returned (user already consented), retain existing session's token
       let finalRefreshToken = refresh_token
       if (!finalRefreshToken) {
-        const existingSession = getSession(event)
         if (existingSession?.refreshToken) {
           finalRefreshToken = existingSession.refreshToken
         }
@@ -292,7 +342,7 @@ export const handler = async (event) => {
         const encrypted = encryptSession(sessionPayload)
         cookieHeader = serializeSessionCookie(encrypted, event)
       } else {
-        console.warn('Warning: Google did not return a refresh token during code exchange.')
+        return json(500, { error: 'Google did not provide a persistent refresh token. Please reconnect and grant offline access.' }, null, origin)
       }
 
       // Never return refresh_token or client_secret to the client

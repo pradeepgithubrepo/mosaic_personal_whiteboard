@@ -11,6 +11,7 @@ export const AuthCallback: React.FC = () => {
   useEffect(() => {
     const handleCallback = async () => {
       const code = searchParams.get('code')
+      const state = searchParams.get('state')
       const errorParam = searchParams.get('error')
       const errorDesc = searchParams.get('error_description')
 
@@ -42,6 +43,7 @@ export const AuthCallback: React.FC = () => {
           body: JSON.stringify({
             action: 'exchange',
             code,
+            state,
             redirect_uri: redirectUri,
           }),
         })
@@ -54,37 +56,17 @@ export const AuthCallback: React.FC = () => {
         }
 
         const tokenData = await tokenRes.json()
-        const { access_token, expires_in, user } = tokenData
-
-        if (!access_token) {
-          throw new Error('No access token received from authentication server.')
-        }
-
-        const expiresAt = Date.now() + (expires_in || 3600) * 1000
-        localStorage.setItem('whiteboard_oauth_access_token', access_token)
-        localStorage.setItem('whiteboard_oauth_expires_at', expiresAt.toString())
-        // Clean up any legacy refresh token from localStorage
+        const { user } = tokenData
+        // Access tokens are fetched on demand and kept in memory by the Drive provider.
+        // Remove any legacy tokens left in browser storage by older versions.
+        localStorage.removeItem('whiteboard_oauth_access_token')
+        localStorage.removeItem('whiteboard_oauth_expires_at')
         localStorage.removeItem('whiteboard_oauth_refresh_token')
 
         if (user) {
           localStorage.setItem('whiteboard_oauth_user_email', user.email || '')
           localStorage.setItem('whiteboard_oauth_user_name', user.name || '')
           localStorage.setItem('whiteboard_oauth_user_picture', user.picture || '')
-        } else {
-          // Fallback user info retrieval if not returned by exchange endpoint
-          setDetails('Retrieving user profile info...')
-          const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-            headers: {
-              Authorization: `Bearer ${access_token}`,
-            },
-          })
-
-          if (userRes.ok) {
-            const userData = await userRes.json()
-            localStorage.setItem('whiteboard_oauth_user_email', userData.email || '')
-            localStorage.setItem('whiteboard_oauth_user_name', userData.name || '')
-            localStorage.setItem('whiteboard_oauth_user_picture', userData.picture || '')
-          }
         }
 
         setDetails('Successfully connected! Redirecting...')

@@ -99,3 +99,18 @@ Use a fine-grained GitHub token restricted to `pradeepgithubrepo/mosaic_personal
 with **Contents: Read and write** permission. Do not add this token to a `VITE_` variable
 or any committed `.env` file. Image data is stored as separate Git blobs, keeping the board
 JSON within GitHub API limits.
+
+### Google Drive OAuth on Netlify
+
+Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` as
+server-side Netlify environment variables. The redirect URI must exactly match the
+Google OAuth client configuration and the deployed callback URL. The browser also
+needs `VITE_GOOGLE_CLIENT_ID`, `VITE_GOOGLE_REDIRECT_URI`, and
+`VITE_STORAGE_PROVIDER=google-drive` as appropriate; never create a
+`VITE_GOOGLE_CLIENT_SECRET` variable.
+
+Add two different server-side secrets, `TOKEN_ENCRYPTION_KEY` and `SESSION_SECRET`.
+Each must contain at least 32 characters. Generate each independently with
+`openssl rand -hex 32`. The first encrypts refresh tokens stored in the
+`HttpOnly` session cookie; the second authenticates that encrypted session.
+Keep both values in Netlify's environment settings and out of source control.

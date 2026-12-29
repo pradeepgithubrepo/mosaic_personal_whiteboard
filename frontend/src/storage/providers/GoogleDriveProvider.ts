@@ -17,17 +17,18 @@ export class GoogleDriveProvider implements StorageProvider {
   public name = 'google-drive'
   private cachedFolders: CachedFolderIds | null = null
   private static refreshPromise: Promise<string> | null = null
+  private static accessToken: string | null = null
+  private static accessTokenExpiresAt = 0
+
+  public static clearAccessToken(): void {
+    GoogleDriveProvider.accessToken = null
+    GoogleDriveProvider.accessTokenExpiresAt = 0
+  }
 
   // Retrieves the access token, auto-refreshing it via Netlify Function if expired
   public async getValidToken(forceRefresh: boolean = false): Promise<string> {
-    const accessToken = localStorage.getItem('whiteboard_oauth_access_token')
-    const expiresAtStr = localStorage.getItem('whiteboard_oauth_expires_at')
-
-    const expiresAt = expiresAtStr ? parseInt(expiresAtStr, 10) : 0
-    const isExpired = !accessToken || Date.now() >= expiresAt - 30 * 1000
-
-    if (!forceRefresh && !isExpired && accessToken) {
-      return accessToken
+    if (!forceRefresh && GoogleDriveProvider.accessToken && Date.now() < GoogleDriveProvider.accessTokenExpiresAt - 30 * 1000) {
+      return GoogleDriveProvider.accessToken
     }
 
     // Coalesce concurrent refresh requests into a single in-flight promise
@@ -49,9 +50,9 @@ export class GoogleDriveProvider implements StorageProvider {
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}))
           if (res.status === 401) {
-            localStorage.removeItem('whiteboard_oauth_access_token')
-            localStorage.removeItem('whiteboard_oauth_expires_at')
-            throw new Error('Google Drive account is not connected or session expired. Please go to Settings and sign in.')
+            GoogleDriveProvider.accessToken = null
+            GoogleDriveProvider.accessTokenExpiresAt = 0
+            throw new Error(errData.error || 'Google Drive authorization expired or was revoked. Please reconnect your Google account in Settings.')
           }
           throw new Error(errData.error || `Token refresh failed with status ${res.status}`)
         }
@@ -63,8 +64,8 @@ export class GoogleDriveProvider implements StorageProvider {
         }
 
         const newExpiresAt = Date.now() + (data.expires_in || 3600) * 1000
-        localStorage.setItem('whiteboard_oauth_access_token', newAccessToken)
-        localStorage.setItem('whiteboard_oauth_expires_at', newExpiresAt.toString())
+        GoogleDriveProvider.accessToken = newAccessToken
+        GoogleDriveProvider.accessTokenExpiresAt = newExpiresAt
 
         if (data.user?.email) {
           localStorage.setItem('whiteboard_oauth_user_email', data.user.email)
@@ -106,7 +107,7 @@ export class GoogleDriveProvider implements StorageProvider {
     if (res.status === 401) {
       console.warn('API returned 401. Retrying token refresh...')
       // Clear expires_at to force refresh
-      localStorage.setItem('whiteboard_oauth_expires_at', '0')
+      GoogleDriveProvider.accessTokenExpiresAt = 0
       const freshToken = await this.getValidToken(true)
       headers.set('Authorization', `Bearer ${freshToken}`)
       try {
@@ -235,14 +236,25 @@ export class GoogleDriveProvider implements StorageProvider {
     const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID
     const redirectUri = import.meta.env.VITE_GOOGLE_REDIRECT_URI || `${window.location.origin}/auth/callback`
 
-    if (!clientId) {
-      throw new Error('Google OAuth client ID not configured in environment.')
+    if (!clientId || !redirectUri) {
+      throw new Error('Google OAuth client ID or redirect URI is not configured in the frontend environment.')
+    }
+
+    const stateResponse = await fetch('/.netlify/functions/google-auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ action: 'start' }),
+    })
+    const stateData = await stateResponse.json().catch(() => ({}))
+    if (!stateResponse.ok || !stateData.state) {
+      throw new Error(stateData.error || 'Could not start a secure Google sign-in session.')
     }
 
     const scope = 'https://www.googleapis.com/auth/drive.file email profile'
     const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(
       redirectUri
-    )}&response_type=code&scope=${encodeURIComponent(
+    )}&response_type=code&state=${encodeURIComponent(stateData.state)}&scope=${encodeURIComponent(
       scope
     )}&access_type=offline&prompt=consent`
 
