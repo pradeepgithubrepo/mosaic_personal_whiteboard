@@ -7,10 +7,14 @@
   directory = "netlify/functions"
 
 [[redirects]]
-  from = "/oauth2/*"
-  to = "https://oauth2.googleapis.com/:splat"
+  from = "/api/auth/google"
+  to = "/.netlify/functions/google-auth"
   status = 200
-  force = true
+
+[[redirects]]
+  from = "/api/auth/google/*"
+  to = "/.netlify/functions/google-auth"
+  status = 200
 
 [[redirects]]
   from = "/google-drive-upload/*"

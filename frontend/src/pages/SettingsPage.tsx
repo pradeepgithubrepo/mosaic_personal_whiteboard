@@ -55,8 +55,34 @@ export const SettingsPage: React.FC = () => {
       setProfile({ email, name: name || 'Google User', picture: picture || '' })
       setConnected(true)
     } else {
-      setProfile(null)
-      setConnected(false)
+      // Check if server-side protected session exists
+      fetch('/.netlify/functions/google-auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ action: 'session' }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data?.connected && data.user?.email) {
+            setProfile({
+              email: data.user.email,
+              name: data.user.name || 'Google User',
+              picture: data.user.picture || '',
+            })
+            setConnected(true)
+            localStorage.setItem('whiteboard_oauth_user_email', data.user.email)
+            if (data.user.name) localStorage.setItem('whiteboard_oauth_user_name', data.user.name)
+            if (data.user.picture) localStorage.setItem('whiteboard_oauth_user_picture', data.user.picture)
+          } else {
+            setProfile(null)
+            setConnected(false)
+          }
+        })
+        .catch(() => {
+          setProfile(null)
+          setConnected(false)
+        })
     }
 
     // Load whiteboard import logs
@@ -77,7 +103,19 @@ export const SettingsPage: React.FC = () => {
     }
   }
 
-  const handleDisconnect = () => {
+  const handleDisconnect = async () => {
+    // Revoke and clear server-side HttpOnly session cookie
+    try {
+      await fetch('/.netlify/functions/google-auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ action: 'logout' }),
+      })
+    } catch (e) {
+      console.warn('Failed to clear server session:', e)
+    }
+
     // Clear all OAuth and folder variables
     localStorage.removeItem('whiteboard_oauth_access_token')
     localStorage.removeItem('whiteboard_oauth_refresh_token')
@@ -92,7 +130,7 @@ export const SettingsPage: React.FC = () => {
     setConnected(false)
     setProviderName('local')
     setWorkspaceDetails(null)
-    setSteps(prev => prev.map(s => ({ ...s, status: 'pending', notes: '' })))
+    setSteps((prev) => prev.map((s) => ({ ...s, status: 'pending', notes: '' })))
     setValidationLogs([])
   }
 
@@ -122,8 +160,8 @@ export const SettingsPage: React.FC = () => {
     log('Case 1: Checking OAuth Token...')
     let token = ''
     try {
-      token = localStorage.getItem('whiteboard_oauth_access_token') || ''
-      if (!token) throw new Error('No access token found in localStorage. Please sign in.')
+      token = await provider.getValidToken()
+      if (!token) throw new Error('No access token found. Please sign in.')
       
       log('Fetching tokeninfo from Google to inspect authorized scopes...')
       const tokenInfoRes = await fetch(`https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=${token}`)

@@ -28,69 +28,72 @@ export const AuthCallback: React.FC = () => {
         return
       }
 
-      setDetails('Exchanging authorization code for tokens...')
+      setDetails('Exchanging authorization code securely...')
       try {
-        const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID
-        const clientSecret = import.meta.env.VITE_GOOGLE_CLIENT_SECRET
         const redirectUri = import.meta.env.VITE_GOOGLE_REDIRECT_URI || `${window.location.origin}/auth/callback`
 
-        if (!clientId || !clientSecret) {
-          throw new Error('Google OAuth credentials are not configured in environment variables.')
-        }
-
-        const params = new URLSearchParams()
-        params.append('code', code)
-        params.append('client_id', clientId)
-        params.append('client_secret', clientSecret)
-        params.append('redirect_uri', redirectUri)
-        params.append('grant_type', 'authorization_code')
-
-        // Fetch tokens via dev proxy /oauth2/token
-        const tokenRes = await fetch('/oauth2/token', {
+        // Secure exchange via Netlify Function (refresh token stored encrypted in HttpOnly cookie)
+        const tokenRes = await fetch('/.netlify/functions/google-auth', {
           method: 'POST',
           headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
+            'Content-Type': 'application/json',
           },
-          body: params.toString(),
+          credentials: 'include',
+          body: JSON.stringify({
+            action: 'exchange',
+            code,
+            redirect_uri: redirectUri,
+          }),
         })
 
         if (!tokenRes.ok) {
-          const rawErr = await tokenRes.text()
+          const errData = await tokenRes.json().catch(() => ({}))
+          const rawErr = errData.error || `HTTP ${tokenRes.status}`
           console.error('Token exchange failed:', rawErr)
-          throw new Error(`Token exchange failed with status ${tokenRes.status}: ${rawErr}`)
+          throw new Error(rawErr)
         }
 
         const tokenData = await tokenRes.json()
-        const { access_token, refresh_token, expires_in } = tokenData
+        const { access_token, expires_in, user } = tokenData
+
+        if (!access_token) {
+          throw new Error('No access token received from authentication server.')
+        }
 
         const expiresAt = Date.now() + (expires_in || 3600) * 1000
         localStorage.setItem('whiteboard_oauth_access_token', access_token)
-        if (refresh_token) {
-          localStorage.setItem('whiteboard_oauth_refresh_token', refresh_token)
-        }
         localStorage.setItem('whiteboard_oauth_expires_at', expiresAt.toString())
+        // Clean up any legacy refresh token from localStorage
+        localStorage.removeItem('whiteboard_oauth_refresh_token')
 
-        // Fetch user profile info
-        setDetails('Retrieving user profile info...')
-        const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: {
-            Authorization: `Bearer ${access_token}`,
-          },
-        })
+        if (user) {
+          localStorage.setItem('whiteboard_oauth_user_email', user.email || '')
+          localStorage.setItem('whiteboard_oauth_user_name', user.name || '')
+          localStorage.setItem('whiteboard_oauth_user_picture', user.picture || '')
+        } else {
+          // Fallback user info retrieval if not returned by exchange endpoint
+          setDetails('Retrieving user profile info...')
+          const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: {
+              Authorization: `Bearer ${access_token}`,
+            },
+          })
 
-        if (userRes.ok) {
-          const userData = await userRes.json()
-          localStorage.setItem('whiteboard_oauth_user_email', userData.email || '')
-          localStorage.setItem('whiteboard_oauth_user_name', userData.name || '')
-          localStorage.setItem('whiteboard_oauth_user_picture', userData.picture || '')
+          if (userRes.ok) {
+            const userData = await userRes.json()
+            localStorage.setItem('whiteboard_oauth_user_email', userData.email || '')
+            localStorage.setItem('whiteboard_oauth_user_name', userData.name || '')
+            localStorage.setItem('whiteboard_oauth_user_picture', userData.picture || '')
+          }
         }
 
         setDetails('Successfully connected! Redirecting...')
         setTimeout(() => navigate('/settings?auth=success', { replace: true }), 1500)
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.error('OAuth Callback handling failed:', err)
+        const errMsg = err instanceof Error ? err.message : 'An error occurred during code-to-token exchange.'
         setError('Authentication Failed')
-        setDetails(err.message || 'An error occurred during code-to-token exchange.')
+        setDetails(errMsg)
         setTimeout(() => navigate('/settings?auth=error', { replace: true }), 5000)
       }
     }

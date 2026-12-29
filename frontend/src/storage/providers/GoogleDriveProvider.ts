@@ -16,69 +16,74 @@ const DRIVE_UPLOAD_API_BASE = '/google-drive-upload/drive/v3'
 export class GoogleDriveProvider implements StorageProvider {
   public name = 'google-drive'
   private cachedFolders: CachedFolderIds | null = null
+  private static refreshPromise: Promise<string> | null = null
 
-  // Retrieves the access token, auto-refreshing it if expired
-  private async getValidToken(): Promise<string> {
+  // Retrieves the access token, auto-refreshing it via Netlify Function if expired
+  public async getValidToken(forceRefresh: boolean = false): Promise<string> {
     const accessToken = localStorage.getItem('whiteboard_oauth_access_token')
     const expiresAtStr = localStorage.getItem('whiteboard_oauth_expires_at')
-    const refreshToken = localStorage.getItem('whiteboard_oauth_refresh_token')
-
-    if (!accessToken) {
-      throw new Error('Google Drive account is not connected. Please go to Settings and sign in.')
-    }
 
     const expiresAt = expiresAtStr ? parseInt(expiresAtStr, 10) : 0
-    // Buffer of 30 seconds before actual expiration
-    if (Date.now() < expiresAt - 30 * 1000) {
+    const isExpired = !accessToken || Date.now() >= expiresAt - 30 * 1000
+
+    if (!forceRefresh && !isExpired && accessToken) {
       return accessToken
     }
 
-    // Attempt token refresh
-    if (!refreshToken) {
-      throw new Error('OAuth session expired and no refresh token was found. Please sign in again.')
+    // Coalesce concurrent refresh requests into a single in-flight promise
+    if (GoogleDriveProvider.refreshPromise) {
+      return GoogleDriveProvider.refreshPromise
     }
 
-    console.log('Access token expired. Attempting automatic refresh...')
-    try {
-      const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID
-      const clientSecret = import.meta.env.VITE_GOOGLE_CLIENT_SECRET
+    GoogleDriveProvider.refreshPromise = (async () => {
+      try {
+        console.log('Refreshing Google OAuth access token via Netlify Function...')
 
-      if (!clientId || !clientSecret) {
-        throw new Error('Google credentials missing in environment.')
+        const res = await fetch('/.netlify/functions/google-auth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ action: 'refresh' }),
+        })
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}))
+          if (res.status === 401) {
+            localStorage.removeItem('whiteboard_oauth_access_token')
+            localStorage.removeItem('whiteboard_oauth_expires_at')
+            throw new Error('Google Drive account is not connected or session expired. Please go to Settings and sign in.')
+          }
+          throw new Error(errData.error || `Token refresh failed with status ${res.status}`)
+        }
+
+        const data = await res.json()
+        const newAccessToken = data.access_token
+        if (!newAccessToken) {
+          throw new Error('No access token received from token refresh service.')
+        }
+
+        const newExpiresAt = Date.now() + (data.expires_in || 3600) * 1000
+        localStorage.setItem('whiteboard_oauth_access_token', newAccessToken)
+        localStorage.setItem('whiteboard_oauth_expires_at', newExpiresAt.toString())
+
+        if (data.user?.email) {
+          localStorage.setItem('whiteboard_oauth_user_email', data.user.email)
+          if (data.user.name) localStorage.setItem('whiteboard_oauth_user_name', data.user.name)
+          if (data.user.picture) localStorage.setItem('whiteboard_oauth_user_picture', data.user.picture)
+        }
+
+        console.log('Access token successfully refreshed.')
+        return newAccessToken
+      } catch (e: unknown) {
+        console.error('Failed to refresh access token:', e)
+        const errMsg = e instanceof Error ? e.message : 'OAuth session expired. Please sign in again.'
+        throw new Error(errMsg)
+      } finally {
+        GoogleDriveProvider.refreshPromise = null
       }
+    })()
 
-      const params = new URLSearchParams()
-      params.append('client_id', clientId)
-      params.append('client_secret', clientSecret)
-      params.append('refresh_token', refreshToken)
-      params.append('grant_type', 'refresh_token')
-
-      const res = await fetch('/oauth2/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: params.toString(),
-      })
-
-      if (!res.ok) {
-        throw new Error(`Token refresh failed with status ${res.status}`)
-      }
-
-      const data = await res.json()
-      const newAccessToken = data.access_token
-      const newExpiresAt = Date.now() + (data.expires_in || 3600) * 1000
-
-      localStorage.setItem('whiteboard_oauth_access_token', newAccessToken)
-      localStorage.setItem('whiteboard_oauth_expires_at', newExpiresAt.toString())
-      if (data.refresh_token) {
-        localStorage.setItem('whiteboard_oauth_refresh_token', data.refresh_token)
-      }
-
-      console.log('Access token successfully refreshed.')
-      return newAccessToken
-    } catch (e: any) {
-      console.error('Failed to refresh access token:', e)
-      throw new Error(`OAuth session expired. Details: ${e.message}`)
-    }
+    return GoogleDriveProvider.refreshPromise
   }
 
   // Wrapper for fetching Google Drive API with retry on 401
@@ -102,7 +107,7 @@ export class GoogleDriveProvider implements StorageProvider {
       console.warn('API returned 401. Retrying token refresh...')
       // Clear expires_at to force refresh
       localStorage.setItem('whiteboard_oauth_expires_at', '0')
-      const freshToken = await this.getValidToken()
+      const freshToken = await this.getValidToken(true)
       headers.set('Authorization', `Bearer ${freshToken}`)
       try {
         res = await fetch(url, { ...options, headers })
@@ -337,7 +342,7 @@ export class GoogleDriveProvider implements StorageProvider {
   }
 
   public async updateFile(fileId: string, content: string | Blob): Promise<void> {
-    let bodyData: any = content
+    const bodyData: BodyInit = content
     let mimeType = 'text/plain'
 
     if (content instanceof Blob) {
@@ -481,6 +486,18 @@ export class GoogleDriveProvider implements StorageProvider {
   // Simulated assets - mapping assets to the Images/ folder in Google Drive
   public async uploadAsset(fileName: string, mimeType: string, data: Blob): Promise<string> {
     const { imagesFolderId } = await this.initializeWorkspace()
+    // Check if asset already exists in Images folder to prevent duplicate uploads during retries
+    const escapedName = fileName.replace(/'/g, "\\'")
+    const query = encodeURIComponent(`'${imagesFolderId}' in parents and name = '${escapedName}' and trashed = false`)
+    const res = await this.apiCall(`${DRIVE_API_BASE}/files?q=${query}&fields=files(id,name)`)
+    const searchData = await res.json()
+    const files = searchData.files || []
+
+    if (files.length > 0) {
+      await this.updateFile(files[0].id, data)
+      return files[0].id
+    }
+
     return this.uploadFile(imagesFolderId, fileName, mimeType, data)
   }
 
